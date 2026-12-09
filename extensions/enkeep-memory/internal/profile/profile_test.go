@@ -284,8 +284,8 @@ func TestRecentOnlyOwn(t *testing.T) {
 	}
 }
 
-// The synthesis has room for six coherent facets, the overview and the recent highlights in Chinese: a live reply ran
-// to 3,200 tokens and was cut off at the old bound of 1,600.
+// The synthesis needs enough output budget for six coherent facets, the overview, and the recent highlights in Chinese
+// without truncating before the JSON reply finishes.
 func TestSynthReplyBound(t *testing.T) {
 	fm := &fakeModel{resp: `{"overview":"o","sections":{},"recent":[]}`}
 	if _, err := Refresh(context.Background(), sampleState(), t.TempDir(), Options{Model: fm, Lang: "zh-Hans"}); err != nil {
@@ -365,9 +365,8 @@ func TestV04ProfileExcludesS3S6AndIsolatesWorkRulesFromSensitive(t *testing.T) {
 	}
 }
 
-// v0.4.0 rehearsal round 2: state.json persisted categories are the single source of truth for profile sensitive
-// sections — profile.Build must NEVER resurrect categories already cleared by Phase 2.2, and ops_runbook entries must
-// never enter profile:cat:*.
+// Persisted categories in state.json are the single source of truth for profile sensitive sections —
+// profile.Build must NEVER resurrect cleared categories, and ops_runbook entries must never enter profile:cat:*.
 func TestV04ProfileSensitiveSSOTNoResurrectionAndNoOpsRunbook(t *testing.T) {
 	st := &store.State{Entries: map[string]*entry.Entry{
 		// Cleared by Phase 2.2 (Categories == nil): even if text contains a health/finance/legal keyword,
