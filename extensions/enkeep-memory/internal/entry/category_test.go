@@ -131,6 +131,7 @@ func TestPayloadCategories(t *testing.T) {
 		{"legal_hukouben", Persona, "需要准备户口本和身份证办理落户手续", CatLegalID},
 		{"relationships_ex_girlfriend", Persona, "提到前女友和前任伴侣的旧事", CatRelationships},
 		{"legal_permit_card", Persona, "居留许可与签证占位事项甲审批通过，占位证件下周寄出", CatLegalID},
+		{"legal_work_permit_approval", Persona, "工卡审批占位事项甲已通过", CatLegalID},
 		{"emotion_anxiety_disorder", Persona, "近期确诊焦虑症并持续接受心理咨询", CatEmotion},
 	}
 	for _, tc := range sensitive {
