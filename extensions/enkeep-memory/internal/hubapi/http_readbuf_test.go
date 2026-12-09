@@ -16,22 +16,20 @@ import (
 	"testing"
 )
 
-type oracleItemsEnvelope struct {
-	Items     []hubItem `json:"items"`
-	MoreAfter bool      `json:"more_after"`
-	More      bool      `json:"more"`
-}
-
-func oracleDecodeItemsPage(body []byte, limit int64) (oracleItemsEnvelope, int, error) {
+func oracleDecodeItemsPage(body []byte, limit int64) (items []hubItem, moreAfter, more bool, readBytes int, err error) {
 	raw, err := io.ReadAll(io.LimitReader(bytes.NewReader(body), limit))
 	if err != nil {
-		return oracleItemsEnvelope{}, 0, err
+		return nil, false, false, 0, err
 	}
-	var env oracleItemsEnvelope
+	var env struct {
+		Items     []hubItem `json:"items"`
+		MoreAfter bool      `json:"more_after"`
+		More      bool      `json:"more"`
+	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return oracleItemsEnvelope{}, len(raw), err
+		return nil, false, false, len(raw), err
 	}
-	return env, len(raw), nil
+	return env.Items, env.MoreAfter, env.More, len(raw), nil
 }
 
 func TestHTTPItemsDecodeAndErrorParity(t *testing.T) {
@@ -226,13 +224,13 @@ func TestHTTPItemsDecodeAndErrorParity(t *testing.T) {
 			var oracleErr error
 			oracleBytes := 0
 			for _, p := range tc.pages {
-				env, n, oerr := oracleDecodeItemsPage(p, 256<<20)
+				rawItems, _, _, n, oerr := oracleDecodeItemsPage(p, maxResponseBytes)
 				oracleBytes += n
 				if oerr != nil {
 					oracleErr = oerr
 					break
 				}
-				oracleRawItems = append(oracleRawItems, env.Items...)
+				oracleRawItems = append(oracleRawItems, rawItems...)
 			}
 
 			if h.Read("items") != oracleBytes {
@@ -512,4 +510,262 @@ func TestHTTPItemsBufferReuseDoesNotAliasPriorPages(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestHTTPItemsStreamExceedingMaxResponseBytes(t *testing.T) {
+	const testCap int64 = 512
+	origCap := maxResponseBytes
+	maxResponseBytes = testCap
+	t.Cleanup(func() { maxResponseBytes = origCap })
+
+	body := []byte(`{"items":[{"id":"u1","seq":1,"ts":"2026-08-15T09:00:01Z","role":"user","kind":"text","text":"` +
+		strings.Repeat("orchard-overflow-", 120) + `"}],"more_after":false}`)
+	if int64(len(body)) <= testCap {
+		t.Fatalf("test body len = %d, must exceed %d", len(body), testCap)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+
+	h := &HTTP{Base: srv.URL, Token: "tok-placeholder", Client: srv.Client()}
+	got, err := h.ItemsPaged(context.Background(), "m1", "s-over", ItemsQuery{Fold: true})
+	_, _, _, oracleBytes, oracleErr := oracleDecodeItemsPage(body, testCap)
+
+	if err == nil || oracleErr == nil {
+		t.Fatalf("expected truncation error: target=%v oracle=%v", err, oracleErr)
+	}
+	if err.Error() != oracleErr.Error() {
+		t.Fatalf("error mismatch:\n got: %q\nwant: %q", err.Error(), oracleErr.Error())
+	}
+	if !strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("err = %q, want unexpected end of JSON input", err.Error())
+	}
+	if h.Read("items") != int(testCap) || oracleBytes != int(testCap) {
+		t.Fatalf("h.Read(items) = %d, oracleBytes = %d, want %d", h.Read("items"), oracleBytes, testCap)
+	}
+	if got.RawBytes != int(testCap) || got.MaxPageBytes != int(testCap) {
+		t.Fatalf("got RawBytes=%d MaxPageBytes=%d, want %d / %d", got.RawBytes, got.MaxPageBytes, testCap, testCap)
+	}
+}
+
+func TestReadResponseBodyDeterministicReuse(t *testing.T) {
+	t.Run("known_content_length_reuses_capacity_and_backing_array", func(t *testing.T) {
+		sizes := []int{64 << 10, 64 << 10, 32 << 10, 64 << 10, 16 << 10}
+		var buf bytes.Buffer
+		var firstCap int
+		var firstPtr *byte
+
+		for i, sz := range sizes {
+			payload := bytes.Repeat([]byte{byte('a' + i)}, sz)
+			raw, err := readResponseBody(bytes.NewReader(payload), int64(len(payload)), &buf)
+			if err != nil {
+				t.Fatalf("page %d readResponseBody: %v", i, err)
+			}
+			if !bytes.Equal(raw, payload) {
+				t.Fatalf("page %d payload mismatch (len=%d, want %d)", i, len(raw), len(payload))
+			}
+			if i == 0 {
+				firstCap = buf.Cap()
+				firstPtr = &raw[0]
+				if firstCap < sz+bytes.MinRead {
+					t.Fatalf("page 0 cap = %d, want >= %d", firstCap, sz+bytes.MinRead)
+				}
+				if firstCap >= 2*sz {
+					t.Fatalf("page 0 cap = %d (>= 2*%d), pre-grow unexpectedly doubled", firstCap, sz)
+				}
+				continue
+			}
+			if buf.Cap() != firstCap {
+				t.Fatalf("page %d cap = %d, want unchanged %d", i, buf.Cap(), firstCap)
+			}
+			if &raw[0] != firstPtr {
+				t.Fatalf("page %d backing array changed: got %p, want %p", i, &raw[0], firstPtr)
+			}
+		}
+	})
+
+	t.Run("chunked_grows_only_on_larger_pages", func(t *testing.T) {
+		var buf bytes.Buffer
+		p0 := bytes.Repeat([]byte{'a'}, 64<<10)
+		raw0, err := readResponseBody(bytes.NewReader(p0), -1, &buf)
+		if err != nil || !bytes.Equal(raw0, p0) {
+			t.Fatalf("page 0 err=%v len=%d", err, len(raw0))
+		}
+		cap1 := buf.Cap()
+		ptr1 := &raw0[0]
+
+		for idx, sz := range []int{64 << 10, 32 << 10} {
+			payload := bytes.Repeat([]byte{byte('b' + idx)}, sz)
+			raw, err := readResponseBody(bytes.NewReader(payload), -1, &buf)
+			if err != nil || !bytes.Equal(raw, payload) {
+				t.Fatalf("same/smaller page %d err=%v len=%d", idx+1, err, len(raw))
+			}
+			if buf.Cap() != cap1 {
+				t.Fatalf("same/smaller page %d cap = %d, want unchanged %d", idx+1, buf.Cap(), cap1)
+			}
+			if &raw[0] != ptr1 {
+				t.Fatalf("same/smaller page %d backing array changed: got %p, want %p", idx+1, &raw[0], ptr1)
+			}
+		}
+
+		// Larger page exceeding cap1 forces growth once, then subsequent smaller pages reuse the new array.
+		bigSize := cap1 + (64 << 10)
+		pBig := bytes.Repeat([]byte{'x'}, bigSize)
+		rawBig, err := readResponseBody(bytes.NewReader(pBig), -1, &buf)
+		if err != nil || !bytes.Equal(rawBig, pBig) {
+			t.Fatalf("large page err=%v len=%d", err, len(rawBig))
+		}
+		capBig := buf.Cap()
+		ptrBig := &rawBig[0]
+		if capBig <= cap1 {
+			t.Fatalf("large page cap = %d, want > %d", capBig, cap1)
+		}
+
+		pAfter := bytes.Repeat([]byte{'y'}, bigSize-(16<<10))
+		rawAfter, err := readResponseBody(bytes.NewReader(pAfter), -1, &buf)
+		if err != nil || !bytes.Equal(rawAfter, pAfter) {
+			t.Fatalf("post-growth page err=%v len=%d", err, len(rawAfter))
+		}
+		if buf.Cap() != capBig {
+			t.Fatalf("post-growth page cap = %d, want unchanged %d", buf.Cap(), capBig)
+		}
+		if &rawAfter[0] != ptrBig {
+			t.Fatalf("post-growth page backing array changed: got %p, want %p", &rawAfter[0], ptrBig)
+		}
+	})
+
+	t.Run("oversized_content_length_does_not_preallocate_past_cap", func(t *testing.T) {
+		origCap := maxResponseBytes
+		maxResponseBytes = 4096
+		t.Cleanup(func() { maxResponseBytes = origCap })
+
+		payload := bytes.Repeat([]byte{'k'}, 1024)
+		var buf bytes.Buffer
+		raw, err := readResponseBody(bytes.NewReader(payload), 1<<20, &buf)
+		if err != nil || !bytes.Equal(raw, payload) {
+			t.Fatalf("oversized Content-Length read err=%v len=%d", err, len(raw))
+		}
+		if buf.Cap() >= 1<<20 {
+			t.Fatalf("buf.Cap() = %d, must not preallocate past maxResponseBytes", buf.Cap())
+		}
+	})
+}
+
+func TestHTTPItemsPageRawByteMetrics(t *testing.T) {
+	p1 := []byte(`{"items":[{"id":"u1","seq":1,"ts":"2026-08-15T09:00:01Z","role":"user","kind":"text","text":"short page"}],"more_after":true}`)
+	p2 := []byte(`{"items":[{"id":"u2","seq":2,"ts":"2026-08-15T09:00:02Z","role":"user","kind":"text","text":"` + strings.Repeat("orchard-", 40) + `"}],"more_after":true}`)
+	p3 := []byte(`{"items":[{"id":"a3","seq":3,"ts":"2026-08-15T09:00:03Z","role":"assistant","kind":"text","text":"end"}],"more_after":false}`)
+
+	t.Run("multi_page_success", func(t *testing.T) {
+		pages := [][]byte{p1, p2, p3}
+		var idx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			i := int(idx.Add(1) - 1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(pages[i])
+		}))
+		t.Cleanup(srv.Close)
+
+		h := &HTTP{Base: srv.URL, Token: "tok-placeholder", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-ok", ItemsQuery{Fold: true})
+		if err != nil {
+			t.Fatalf("ItemsPaged: %v", err)
+		}
+		wantTotal := len(p1) + len(p2) + len(p3)
+		wantMax := len(p2)
+		if got.RawBytes != wantTotal || got.MaxPageBytes != wantMax || h.Read("items") != wantTotal {
+			t.Fatalf("got RawBytes=%d MaxPageBytes=%d h.Read=%d, want %d / %d / %d",
+				got.RawBytes, got.MaxPageBytes, h.Read("items"), wantTotal, wantMax, wantTotal)
+		}
+	})
+
+	t.Run("bad_json_on_second_page_still_counts_full_read_bytes", func(t *testing.T) {
+		badPage := []byte(`{"items":[{"id":"broken","seq":2` + strings.Repeat(" ", 400))
+		var idx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if idx.Add(1) == 1 {
+				_, _ = w.Write(p1)
+				return
+			}
+			_, _ = w.Write(badPage)
+		}))
+		t.Cleanup(srv.Close)
+
+		h := &HTTP{Base: srv.URL, Token: "tok-placeholder", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-badjson", ItemsQuery{Fold: true})
+		if err == nil {
+			t.Fatal("expected JSON syntax error on page 2")
+		}
+		wantTotal := len(p1) + len(badPage)
+		wantMax := max(len(p1), len(badPage))
+		if got.RawBytes != wantTotal || got.MaxPageBytes != wantMax || h.Read("items") != wantTotal {
+			t.Fatalf("got RawBytes=%d MaxPageBytes=%d h.Read=%d, want %d / %d / %d",
+				got.RawBytes, got.MaxPageBytes, h.Read("items"), wantTotal, wantMax, wantTotal)
+		}
+	})
+
+	t.Run("http_500_on_second_page_counts_full_read_bytes", func(t *testing.T) {
+		errBody := []byte(`{"error":"upstream failed","code":"internal"}`)
+		var idx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if idx.Add(1) == 1 {
+				_, _ = w.Write(p1)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write(errBody)
+		}))
+		t.Cleanup(srv.Close)
+
+		h := &HTTP{Base: srv.URL, Token: "tok-placeholder", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-err500", ItemsQuery{Fold: true})
+		if err == nil {
+			t.Fatal("expected HTTP 500 error on page 2")
+		}
+		wantTotal := len(p1) + len(errBody)
+		wantMax := max(len(p1), len(errBody))
+		if got.RawBytes != wantTotal || got.MaxPageBytes != wantMax || h.Read("items") != wantTotal {
+			t.Fatalf("got RawBytes=%d MaxPageBytes=%d h.Read=%d, want %d / %d / %d",
+				got.RawBytes, got.MaxPageBytes, h.Read("items"), wantTotal, wantMax, wantTotal)
+		}
+	})
+
+	t.Run("mid_read_network_error_counts_only_completed_pages", func(t *testing.T) {
+		var idx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if idx.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(p1)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"items\":[")
+			_ = rw.Flush()
+			_ = conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+
+		h := &HTTP{Base: srv.URL, Token: "tok-placeholder", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-netfail", ItemsQuery{Fold: true})
+		if err == nil {
+			t.Fatal("expected mid-read network error on page 2")
+		}
+		if got.RawBytes != len(p1) || got.MaxPageBytes != len(p1) || h.Read("items") != len(p1) {
+			t.Fatalf("got RawBytes=%d MaxPageBytes=%d h.Read=%d, want %d / %d / %d",
+				got.RawBytes, got.MaxPageBytes, h.Read("items"), len(p1), len(p1), len(p1))
+		}
+	})
 }

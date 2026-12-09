@@ -69,7 +69,33 @@ func (h *HTTP) get(ctx context.Context, kind, path string, q url.Values, out any
 	return h.do(ctx, kind, http.MethodGet, path, q, nil, out)
 }
 
+// maxResponseBytes caps a single hub HTTP response body (256 MiB in production).
+var maxResponseBytes int64 = 256 << 20
+
+// readResponseBody reads up to maxResponseBytes from body into buf, reusing
+// buf's backing array across calls. When contentLength is known and within the
+// cap, buf is pre-grown with bytes.MinRead headroom so bytes.Buffer.ReadFrom
+// does not trigger an extra doubling allocation while probing io.EOF.
+func readResponseBody(body io.Reader, contentLength int64, buf *bytes.Buffer) ([]byte, error) {
+	buf.Reset()
+	if contentLength > 0 && contentLength <= maxResponseBytes {
+		need := int(contentLength) + bytes.MinRead
+		if buf.Cap() < need {
+			buf.Grow(need)
+		}
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(body, maxResponseBytes)); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func (h *HTTP) do(ctx context.Context, kind, method, path string, q url.Values, body any, out any) error {
+	_, err := h.doBuf(ctx, kind, method, path, q, body, out, nil)
+	return err
+}
+
+func (h *HTTP) doBuf(ctx context.Context, kind, method, path string, q url.Values, body any, out any, buf *bytes.Buffer) (int, error) {
 	u := strings.TrimRight(h.Base, "/") + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -78,13 +104,13 @@ func (h *HTTP) do(ctx context.Context, kind, method, path string, q url.Values, 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+h.Token)
 	req.Header.Set("Accept", "application/json")
@@ -97,28 +123,33 @@ func (h *HTTP) do(ctx context.Context, kind, method, path string, q url.Values, 
 	}
 	resp, err := c.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if err != nil {
-		return err
+	if buf == nil {
+		var local bytes.Buffer
+		buf = &local
 	}
+	raw, err := readResponseBody(resp.Body, resp.ContentLength, buf)
+	if err != nil {
+		return 0, err
+	}
+	n := len(raw)
 	h.mu.Lock()
 	if h.bytes == nil {
 		h.bytes = map[string]int{}
 	}
-	h.bytes[kind] += len(raw)
+	h.bytes[kind] += n
 	h.mu.Unlock()
 	if resp.StatusCode >= 300 {
 		e := &apiError{Status: resp.StatusCode}
 		_ = json.Unmarshal(raw, e)
-		return mapStatus(e)
+		return n, mapStatus(e)
 	}
 	if out == nil {
-		return nil
+		return n, nil
 	}
-	return json.Unmarshal(raw, out)
+	return n, json.Unmarshal(raw, out)
 }
 
 // mapStatus turns a refusal into what the curator records: 403 for a scope not granted is ErrNoScope (so is a
@@ -348,9 +379,11 @@ var maxItemPages = 500
 
 // ItemsPage holds session items together with pagination diagnostics (v0.5 §1.4).
 type ItemsPage struct {
-	Items     []Item
-	Truncated bool
-	Pages     int
+	Items        []Item
+	Truncated    bool
+	Pages        int
+	RawBytes     int // total response bytes read across pages (counted after each full page read)
+	MaxPageBytes int // largest single-page response byte count across pages
 }
 
 // ItemsPagedHub is optionally implemented by hubs that report pagination truncation alongside
@@ -401,13 +434,28 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 	// producing output byte-identical to folding all pages after pagination.
 	streamFold := q.Fold && q.Through == 0
 	var out []Item
+	var pageBuf bytes.Buffer
 	folder := workFolder{known: true}
 	pages := 0
+	rawBytes := 0
+	maxPageBytes := 0
 	result := func(truncated bool) ItemsPage {
 		if streamFold {
-			return ItemsPage{Items: folder.finish(), Truncated: truncated, Pages: pages}
+			return ItemsPage{
+				Items:        folder.finish(),
+				Truncated:    truncated,
+				Pages:        pages,
+				RawBytes:     rawBytes,
+				MaxPageBytes: maxPageBytes,
+			}
 		}
-		return ItemsPage{Items: out, Truncated: truncated, Pages: pages}
+		return ItemsPage{
+			Items:        out,
+			Truncated:    truncated,
+			Pages:        pages,
+			RawBytes:     rawBytes,
+			MaxPageBytes: maxPageBytes,
+		}
 	}
 	prevLast := -1
 	for page := 0; page < limit; page++ {
@@ -416,7 +464,12 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			MoreAfter bool      `json:"more_after"`
 			More      bool      `json:"more"`
 		}
-		if err := h.get(ctx, "items", path, v, &r); err != nil {
+		n, err := h.doBuf(ctx, "items", http.MethodGet, path, v, nil, &r, &pageBuf)
+		rawBytes += n
+		if n > maxPageBytes {
+			maxPageBytes = n
+		}
+		if err != nil {
 			return result(false), err
 		}
 		pages++
