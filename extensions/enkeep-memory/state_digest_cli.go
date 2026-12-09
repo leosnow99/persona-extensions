@@ -432,7 +432,7 @@ func sanitizeStringIntMap(in map[string]int, sanitized *int) map[string]int {
 	return out
 }
 
-func sha256HexString(s string) string {
+func stateDigestSHA256Hex(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -482,7 +482,7 @@ func hashCorrection(c *entry.Correction) (hCore, hEntry, hIssue string, err erro
 		return "", "", "", err
 	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), sha256HexString(c.Entry), sha256HexString(c.Issue), nil
+	return hex.EncodeToString(sum[:]), stateDigestSHA256Hex(c.Entry), stateDigestSHA256Hex(c.Issue), nil
 }
 
 func sameFileUnchanged(before, after os.FileInfo) bool {
