@@ -44,6 +44,10 @@
 //	                                       one-click rollback of era=history pilot entries (raw archives/done kept)
 //	enkeep-memory history-replay -state DIR -month YYYY-MM [-dry-run] [-as-of YYYY-MM-DD]
 //	                                       zero-model re-settlement of one archived month
+//	enkeep-memory state-digest -state DIR -day YYYY-MM-DD -exec-day YYYY-MM-DD [-runs-since YYYY-MM-DD] -out FILE
+//	                                       stream a content-free verification digest from read-only state files
+//	enkeep-memory state-digest-diff -before FILE -after FILE
+//	                                       compare two state-digest files and check zero-regression invariants
 package main
 
 import (
@@ -102,6 +106,13 @@ func memguardConfigForArgs(args []string, logf func(format string, args ...any))
 	if isServeArgs(args) {
 		return memguard.Config{Logf: logf}
 	}
+	if len(args) > 0 && (args[0] == "state-digest" || args[0] == "state-digest-diff") {
+		return memguard.Config{
+			LimitMiB: memguard.MinLimitMiB,
+			GOGC:     memguard.DefaultGOGC,
+			Logf:     logf,
+		}
+	}
 	return memguard.OfflineConfig(logf)
 }
 
@@ -150,6 +161,20 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "exit-audit" {
 		if err := exitAuditCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory exit-audit:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "state-digest" {
+		if err := stateDigestCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory state-digest:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "state-digest-diff" {
+		if err := stateDigestDiffCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory state-digest-diff:", err)
 			os.Exit(1)
 		}
 		return
